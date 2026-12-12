@@ -1,20 +1,84 @@
 name: NuGet Push from Codebelt
-description: An opinionated action that downloads existing NuGet packages and pushes them to a package source and publishes them.
+description: Publish existing packages using dotnet nuget push.
 inputs:
   source:
-    description: The NuGet source to push the packages to. Default is https://api.nuget.org/v3/index.json.
-    required: false
-    default: 'https://api.nuget.org/v3/index.json'
+    description: NuGet feed.
+    default: https://api.nuget.org/v3/index.json
   verbosity-level:
-    description: Sets the verbosity level of the command. Allowed values are quiet, normal and detailed. The default is quiet.
-    required: true
-    default: 'quiet'
+    description: Legacy quiet, normal or detailed output preference.
+    default: quiet
+  api-key:
+    description: API key for the target feed. Omit for configured credentials or Trusted Publishing.
+    default: ''
+  nuget-user:
+    description: NuGet profile name for Trusted Publishing on nuget.org.
+    default: ''
+  package-directory:
+    description: Directory containing packages. Defaults to the workspace.
+    default: ''
+  version:
+    description: Enable reconciliation for this exact release version.
+    default: ''
+  expected-sha:
+    description: Authoritative release commit.
+    default: ''
+  expected-ids:
+    description: Exact comma-separated inventory.
+    default: ''
 runs:
   using: composite
   steps:
-    - name: Push
-      run: nuget push '${{ github.workspace }}/*.nupkg' -Source ${{ inputs.source }} -SkipDuplicate -Verbosity ${{ inputs.verbosity-level }}
-      shell: bash
+    - name: Check publication contract
+      shell: pwsh
+      env:
+        FEED: ${{ inputs.source }}
+        USER_NAME: ${{ inputs.nuget-user }}
+        KEY: ${{ inputs.api-key }}
+        VERSION: ${{ inputs.version }}
+        SHA: ${{ inputs.expected-sha }}
+        IDS: ${{ inputs.expected-ids }}
+      run: |
+        if (($env:VERSION -or $env:USER_NAME) -and $env:FEED -cne 'https://api.nuget.org/v3/index.json') { throw 'Trusted Publishing and reconciliation require nuget.org.' }
+        if ($env:USER_NAME -and $env:KEY) { throw 'Select only one authentication method.' }
+        if ($env:USER_NAME -and !$env:ACTIONS_ID_TOKEN_REQUEST_URL) { throw 'Grant id-token: write on the calling job.' }
+        if (($env:SHA -or $env:IDS) -and !$env:VERSION) { throw 'Missing release version.' }
+
+    - id: plan
+      if: inputs.version != ''
+      uses: codebeltnet/nuget-release-validate@8b672f8a1db45e79d326e25b52cb2ee649124005
+      with:
+        package-directory: ${{ inputs.package-directory || github.workspace }}
+        version: ${{ inputs.version }}
+        expected-sha: ${{ inputs.expected-sha }}
+        expected-ids: ${{ inputs.expected-ids }}
+
+    - id: login
+      if: inputs.nuget-user != '' && steps.plan.outputs.missing != '[]'
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+      with:
+        user: ${{ inputs.nuget-user }}
+
+    - name: Publish selected packages
+      shell: pwsh
+      env:
+        FEED: ${{ inputs.source }}
+        DIRECTORY_PATH: ${{ inputs.package-directory || github.workspace }}
+        VERSION: ${{ inputs.version }}
+        PLAN: ${{ steps.plan.outputs.missing }}
+        USER_NAME: ${{ inputs.nuget-user }}
+        KEY: ${{ steps.login.outputs.NUGET_API_KEY || inputs.api-key }}
+        VERBOSITY: ${{ inputs.verbosity-level }}
+      run: '& "$env:GITHUB_ACTION_PATH/Push-Packages.ps1"'
+
+    - name: Confirm every expected package including duplicates
+      if: inputs.version != ''
+      uses: codebeltnet/nuget-release-validate@8b672f8a1db45e79d326e25b52cb2ee649124005
+      with:
+        package-directory: ${{ inputs.package-directory || github.workspace }}
+        version: ${{ inputs.version }}
+        expected-sha: ${{ inputs.expected-sha }}
+        expected-ids: ${{ inputs.expected-ids }}
+        require-all: 'true'
 branding:
-  icon: 'umbrella'
-  color: 'blue'
+  icon: umbrella
+  color: blue
