@@ -10,6 +10,9 @@ inputs:
   api-key:
     description: API key for the target feed. Omit for configured credentials or Trusted Publishing.
     default: ''
+  trusted-publishing:
+    description: Require OIDC and reject missing profile names or static credentials.
+    default: 'false'
   nuget-user:
     description: NuGet profile name for Trusted Publishing on nuget.org.
     default: ''
@@ -18,6 +21,9 @@ inputs:
     default: ''
   version:
     description: Enable reconciliation for this exact release version.
+    default: ''
+  expected-manifest:
+    description: Original package inventory fingerprint from preflight.
     default: ''
   expected-sha:
     description: Authoritative release commit.
@@ -31,6 +37,7 @@ runs:
     - name: Check publication contract
       shell: pwsh
       env:
+        REQUIRE_OIDC: ${{ inputs.trusted-publishing }}
         FEED: ${{ inputs.source }}
         USER_NAME: ${{ inputs.nuget-user }}
         KEY: ${{ inputs.api-key }}
@@ -38,6 +45,8 @@ runs:
         SHA: ${{ inputs.expected-sha }}
         IDS: ${{ inputs.expected-ids }}
       run: |
+        if ([bool]::Parse($env:REQUIRE_OIDC) -and [string]::IsNullOrWhiteSpace($env:USER_NAME)) { throw 'NuGet Trusted Publishing requires a profile name.' }
+        if ($env:VERSION -and !$env:USER_NAME -and !$env:KEY) { throw 'Reconciliation requires explicit credentials.' }
         if (($env:VERSION -or $env:USER_NAME) -and $env:FEED -cne 'https://api.nuget.org/v3/index.json') { throw 'Trusted Publishing and reconciliation require nuget.org.' }
         if ($env:USER_NAME -and $env:KEY) { throw 'Select only one authentication method.' }
         if ($env:USER_NAME -and !$env:ACTIONS_ID_TOKEN_REQUEST_URL) { throw 'Grant id-token: write on the calling job.' }
@@ -45,15 +54,27 @@ runs:
 
     - id: plan
       if: inputs.version != ''
-      uses: codebeltnet/nuget-release-validate@8b672f8a1db45e79d326e25b52cb2ee649124005
+      uses: codebeltnet/nuget-release-validate@3568ad67dccd7182f99b35b09e9d2a0d871336cf
       with:
         package-directory: ${{ inputs.package-directory || github.workspace }}
         version: ${{ inputs.version }}
+        expected-manifest: ${{ inputs.expected-manifest }}
         expected-sha: ${{ inputs.expected-sha }}
         expected-ids: ${{ inputs.expected-ids }}
 
+    - name: Recheck live release tag immediately before publication
+      if: inputs.expected-sha != ''
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ inputs.version }}
+        SHA: ${{ inputs.expected-sha }}
+      run: |
+        $actual = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs/tags/v$env:VERSION" --jq .sha
+        if ($LASTEXITCODE -or $actual -cne $env:SHA) { throw 'Release tag moved or could not be verified.' }
+
     - id: login
-      if: inputs.nuget-user != '' && steps.plan.outputs.missing != '[]'
+      if: inputs.nuget-user != '' && (steps.plan.outputs.missing != '[]' || steps.plan.outputs.symbols != '[]')
       uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
       with:
         user: ${{ inputs.nuget-user }}
@@ -70,15 +91,24 @@ runs:
         VERBOSITY: ${{ inputs.verbosity-level }}
       run: '& "$env:GITHUB_ACTION_PATH/Push-Packages.ps1"'
 
-    - name: Confirm every expected package including duplicates
+    - id: confirmed
+      name: Confirm every expected package including duplicates
       if: inputs.version != ''
-      uses: codebeltnet/nuget-release-validate@8b672f8a1db45e79d326e25b52cb2ee649124005
+      uses: codebeltnet/nuget-release-validate@3568ad67dccd7182f99b35b09e9d2a0d871336cf
       with:
         package-directory: ${{ inputs.package-directory || github.workspace }}
         version: ${{ inputs.version }}
+        expected-manifest: ${{ inputs.expected-manifest }}
         expected-sha: ${{ inputs.expected-sha }}
         expected-ids: ${{ inputs.expected-ids }}
         require-all: 'true'
+    - name: Submit original symbols after primary verification
+      if: inputs.version != ''
+      shell: pwsh
+      env:
+        SYMBOLS: ${{ steps.confirmed.outputs.symbols }}
+        KEY: ${{ steps.login.outputs.NUGET_API_KEY || inputs.api-key }}
+      run: '& "$env:GITHUB_ACTION_PATH/Submit-Symbols.ps1"'
 branding:
   icon: umbrella
   color: blue
