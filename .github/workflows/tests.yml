@@ -65,6 +65,78 @@ jobs:
             if ($pushes.Count -ne 2) { throw "Expected two pushes to $endpoint, found $($pushes.Count)." }
           }
 
+  verbosity:
+    name: Verbosity levels and v2 calls (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install .NET
+        uses: codebeltnet/install-dotnet@v3
+      - name: Pack the fixture package and its symbol package
+        shell: pwsh
+        run: |
+          dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Create a separate local folder feed for every case
+        shell: pwsh
+        run: |
+          foreach ($case in 'quiet', 'minimal', 'normal', 'detailed', 'diagnostic', 'v2') {
+            New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/feed-$case" | Out-Null
+          }
+      - name: Quiet
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-quiet
+          api-key: fixture-api-key
+          verbosity-level: q
+          package-directory: ${{ runner.temp }}/packages
+      - name: Minimal
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-minimal
+          api-key: fixture-api-key
+          verbosity-level: minimal
+          package-directory: ${{ runner.temp }}/packages
+      - name: Normal
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-normal
+          api-key: fixture-api-key
+          verbosity-level: normal
+          package-directory: ${{ runner.temp }}/packages
+      - name: Detailed
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-detailed
+          api-key: fixture-api-key
+          verbosity-level: d
+          package-directory: ${{ runner.temp }}/packages
+      - name: Diagnostic
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-diagnostic
+          api-key: fixture-api-key
+          verbosity-level: diag
+          package-directory: ${{ runner.temp }}/packages
+      - name: v2 call without a credential input
+        shell: pwsh
+        run: Copy-Item "$env:RUNNER_TEMP/packages/*" .
+      - uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-v2
+          verbosity-level: detailed
+      - name: Verify every case reached its feed
+        shell: pwsh
+        run: |
+          foreach ($case in 'quiet', 'minimal', 'normal', 'detailed', 'diagnostic', 'v2') {
+            if (-not (Get-ChildItem "$env:RUNNER_TEMP/feed-$case" -Recurse -Filter '*.nupkg' -File)) { throw "No package reached feed-$case." }
+          }
+
   rejections:
     name: Rejections and failure propagation
     runs-on: ubuntu-latest
@@ -97,11 +169,22 @@ jobs:
           api-key: fixture-api-key
           trusted-publishing-user: codebelt
           package-directory: ${{ runner.temp }}/packages
-      - id: unauthenticated
-        name: No authentication method
+      - id: validated-unauthenticated
+        name: Release validation without a credential input
         continue-on-error: true
         uses: ./
         with:
+          validate-release: 'true'
+          version: 1.0.0
+          package-directory: ${{ runner.temp }}/packages
+      - id: unknown-verbosity
+        name: Unknown verbosity level
+        continue-on-error: true
+        uses: ./
+        with:
+          source: https://localhost:1/v3/index.json
+          api-key: fixture-api-key
+          verbosity-level: loud
           package-directory: ${{ runner.temp }}/packages
       - id: trusted-elsewhere
         name: Trusted Publishing to another source
@@ -152,7 +235,7 @@ jobs:
           OUTCOMES: ${{ toJSON(steps) }}
         run: |
           $steps = $env:OUTCOMES | ConvertFrom-Json
-          $cases = 'unreachable', 'ambiguous', 'unauthenticated', 'trusted-elsewhere', 'validated-elsewhere', 'expectations-without-validation', 'invalid-release', 'trusted-without-policy'
+          $cases = 'unreachable', 'ambiguous', 'validated-unauthenticated', 'unknown-verbosity', 'trusted-elsewhere', 'validated-elsewhere', 'expectations-without-validation', 'invalid-release', 'trusted-without-policy'
           $unexpected = $cases | Where-Object { $steps.$_.outcome -ne 'failure' }
           if ($unexpected) { throw "Expected failure, but these cases did not fail: $($unexpected -join ', ')" }
           Write-Host "All $($cases.Count) cases failed as expected."
