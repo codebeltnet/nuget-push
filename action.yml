@@ -1,20 +1,39 @@
 name: NuGet Push from Codebelt
-description: An opinionated action that downloads existing NuGet packages and pushes them to a package source and publishes them.
+description: An opinionated action that pushes NuGet packages, and their symbol packages, to a package source with dotnet nuget push.
 inputs:
   source:
     description: The NuGet source to push the packages to. Default is https://api.nuget.org/v3/index.json.
     required: false
     default: 'https://api.nuget.org/v3/index.json'
-  verbosity-level:
-    description: Sets the verbosity level of the command. Allowed values are quiet, normal and detailed. The default is quiet.
-    required: true
-    default: 'quiet'
+  package-directory:
+    description: Directory containing the .nupkg files to push; .snupkg files beside them are pushed with them. Default is the workspace.
+    required: false
+    default: ${{ github.workspace }}
+  api-key:
+    description: A static NuGet API key, passed from a secret.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
-    - name: Push
-      run: nuget push '${{ github.workspace }}/*.nupkg' -Source ${{ inputs.source }} -SkipDuplicate -Verbosity ${{ inputs.verbosity-level }}
-      shell: bash
+    - name: Check inputs
+      shell: pwsh
+      env:
+        HAS_API_KEY: ${{ inputs.api-key != '' }}
+      run: |
+        if ($env:HAS_API_KEY -ne 'true') {
+          throw 'Provide api-key to authenticate with the NuGet source.'
+        }
+
+    - name: Push packages
+      shell: pwsh
+      env:
+        PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
+        SOURCE: ${{ inputs.source }}
+        NUGET_API_KEY: ${{ inputs.api-key }}
+      run: |
+        dotnet nuget push (Join-Path $env:PACKAGE_DIRECTORY '*.nupkg') --source $env:SOURCE --api-key $env:NUGET_API_KEY --skip-duplicate
+        exit $LASTEXITCODE
 branding:
   icon: 'umbrella'
   color: 'blue'
