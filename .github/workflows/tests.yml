@@ -175,6 +175,16 @@ jobs:
             try { Invoke-RestMethod http://localhost:5555/v3/index.json | Out-Null; exit 0 } catch { Start-Sleep -Seconds 1 }
           }
           throw 'The local feed did not start.'
+      - name: Start a proxy that refuses and records connections to the nuget.org push host
+        shell: pwsh
+        run: |
+          # Cases that must target nuget.org run through this proxy: restores and validation downloads from
+          # api.nuget.org pass, while www.nuget.org, which receives uploads, is refused, so no fixture key leaves the runner.
+          Start-Process dotnet -ArgumentList 'run', '--file', 'tests/RecordingProxy.cs', '--', '5556', "$env:RUNNER_TEMP/proxy.log", 'www.nuget.org'
+          foreach ($attempt in 1..90) {
+            try { [Net.Sockets.TcpClient]::new('127.0.0.1', 5556).Dispose(); exit 0 } catch { Start-Sleep -Seconds 1 }
+          }
+          throw 'The recording proxy did not start.'
       - id: unreachable
         name: Unreachable source
         continue-on-error: true
@@ -186,6 +196,8 @@ jobs:
       - id: ambiguous
         name: Both authentication methods
         continue-on-error: true
+        env:
+          HTTPS_PROXY: http://127.0.0.1:5556
         uses: ./
         with:
           api-key: fixture-api-key
@@ -194,6 +206,8 @@ jobs:
       - id: validated-unauthenticated
         name: Release validation without a credential input
         continue-on-error: true
+        env:
+          HTTPS_PROXY: http://127.0.0.1:5556
         uses: ./
         with:
           validate-release: 'true'
@@ -238,6 +252,8 @@ jobs:
       - id: invalid-release
         name: Validation failure blocks publication
         continue-on-error: true
+        env:
+          HTTPS_PROXY: http://127.0.0.1:5556
         uses: ./
         with:
           api-key: fixture-api-key
@@ -262,4 +278,10 @@ jobs:
           if ($unexpected) { throw "Expected failure, but these cases did not fail: $($unexpected -join ', ')" }
           $uploads = @(Get-Content "$env:RUNNER_TEMP/feed.log" | Where-Object { $_ -like 'PUT *' })
           if ($uploads) { throw "Rejected cases must never upload, but the feed received: $($uploads -join '; ')" }
-          Write-Host "All $($cases.Count) cases failed as expected, and none reached the push endpoint."
+          $connections = @(Get-Content "$env:RUNNER_TEMP/proxy.log" -ErrorAction SilentlyContinue)
+          $connections
+          $pushes = @($connections | Where-Object { $_ -like 'CONNECT www.nuget.org:*' })
+          if ($pushes) { throw "Rejected nuget.org cases must never reach the push host, but the proxy saw: $($pushes -join '; ')" }
+          # Release validation restores and queries api.nuget.org, so an empty log means the proxy was bypassed.
+          if (-not ($connections | Where-Object { $_ -like '* tunneled' })) { throw 'The recording proxy saw no traffic, so it did not observe the nuget.org cases.' }
+          Write-Host "All $($cases.Count) cases failed as expected, and none reached a push endpoint."
