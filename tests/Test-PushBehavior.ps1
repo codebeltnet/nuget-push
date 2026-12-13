@@ -57,7 +57,9 @@ try {
         }
         try {
             $log = & pwsh -NoProfile -Command "& { `$ErrorActionPreference = 'Stop'; & '$checkScript' }" 2>&1 | ForEach-Object { "$_" }
-            [pscustomobject]@{ Exit = $LASTEXITCODE; Log = ($log -join "`n"); Output = (Get-Content -LiteralPath $output -Raw) }
+            # Error output wraps at the console width, with a '| ' gutter on continuation lines, so messages are matched on one line.
+            $flat = (($log -join ' ') -replace '\s+\|\s+', ' ') -replace '\s+', ' '
+            [pscustomobject]@{ Exit = $LASTEXITCODE; Log = ($log -join "`n"); Flat = $flat; Output = (Get-Content -LiteralPath $output -Raw) }
         }
         finally {
             foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
@@ -94,7 +96,7 @@ try {
     )
     foreach ($case in $rejections) {
         $result = Invoke-Check $case.Inputs
-        Assert-That ($result.Exit -ne 0 -and $result.Log -match $case.Message) "$($case.Name) is rejected with its own message" $result.Log
+        Assert-That ($result.Exit -ne 0 -and $result.Flat -match $case.Message) "$($case.Name) is rejected with its own message" $result.Log
     }
 
     function Invoke-Push([string] $Verbosity, [string] $Source, [string] $Authentication = 'api-key', [string] $Key = $secret) {
