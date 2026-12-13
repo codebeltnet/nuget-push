@@ -55,7 +55,7 @@ runs:
         RELEASE_VERSION: ${{ inputs.version }}
         EXPECTED: ${{ inputs.expected-commit-sha }}${{ inputs.expected-package-ids }}
       run: |
-        $verbosity = switch -Regex ($env:VERBOSITY.Trim()) {
+        $verbosity = switch -Regex ("$env:VERBOSITY".Trim()) {
           '^(|q|quiet)$' { 'quiet' }
           '^(m|minimal)$' { 'minimal' }
           '^(n|normal)$' { 'normal' }
