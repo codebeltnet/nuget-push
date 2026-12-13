@@ -10,7 +10,11 @@ inputs:
     required: false
     default: ${{ github.workspace }}
   api-key:
-    description: A static NuGet API key, passed from a secret.
+    description: A static NuGet API key, passed from a secret. Provide either api-key or trusted-publishing-user.
+    required: false
+    default: ''
+  trusted-publishing-user:
+    description: The nuget.org profile name that owns the Trusted Publishing policy for the calling workflow. Requires the id-token write permission. Provide either api-key or trusted-publishing-user.
     required: false
     default: ''
 runs:
@@ -19,18 +23,34 @@ runs:
     - name: Check inputs
       shell: pwsh
       env:
+        SOURCE: ${{ inputs.source }}
         HAS_API_KEY: ${{ inputs.api-key != '' }}
+        TRUSTED_PUBLISHING_USER: ${{ inputs.trusted-publishing-user }}
       run: |
-        if ($env:HAS_API_KEY -ne 'true') {
-          throw 'Provide api-key to authenticate with the NuGet source.'
+        $trusted = $env:TRUSTED_PUBLISHING_USER -ne ''
+        if ($env:HAS_API_KEY -eq 'true' -and $trusted) {
+          throw 'Provide either api-key or trusted-publishing-user, not both.'
         }
+        if ($env:HAS_API_KEY -ne 'true' -and -not $trusted) {
+          throw 'Provide api-key or trusted-publishing-user to authenticate with the NuGet source.'
+        }
+        $nugetOrg = $env:SOURCE.TrimEnd('/') -eq 'https://api.nuget.org/v3/index.json'
+        if ($trusted -and -not $nugetOrg) {
+          throw "Trusted Publishing issues nuget.org API keys, so packages must be pushed to https://api.nuget.org/v3/index.json, not '$env:SOURCE'."
+        }
+    - id: trusted-publishing
+      name: Authenticate with NuGet Trusted Publishing
+      if: ${{ inputs.trusted-publishing-user != '' }}
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+      with:
+        user: ${{ inputs.trusted-publishing-user }}
 
     - name: Push packages
       shell: pwsh
       env:
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
         SOURCE: ${{ inputs.source }}
-        NUGET_API_KEY: ${{ inputs.api-key }}
+        NUGET_API_KEY: ${{ inputs.trusted-publishing-user != '' && steps.trusted-publishing.outputs.NUGET_API_KEY || inputs.api-key }}
       run: |
         dotnet nuget push (Join-Path $env:PACKAGE_DIRECTORY '*.nupkg') --source $env:SOURCE --api-key $env:NUGET_API_KEY --skip-duplicate
         exit $LASTEXITCODE
