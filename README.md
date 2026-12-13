@@ -1,6 +1,6 @@
 # NuGet Push from Codebelt
 
-Uses the NuGet CLI `nuget push` [command](https://learn.microsoft.com/en-us/nuget/reference/cli-reference/cli-ref-push) that pushes a package to a package source and publishes it. Leverages the official [setup-nuget action](https://github.com/nuget/setup-nuget/) pre-configured specifically for the majority.
+Uses the .NET SDK `dotnet nuget push` [command](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-nuget-push) to push NuGet packages, and the symbol packages beside them, to a package source. Versions that already exist are always skipped with `--skip-duplicate`. It authenticates with either a static API key or [NuGet Trusted Publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing), and can validate a release with [nuget-release-validate](https://github.com/codebeltnet/nuget-release-validate) before it authenticates.
 
 > This action is part of the Codebelt umbrella and ensures a consistent way of: 
 > 
@@ -18,7 +18,7 @@ Uses the NuGet CLI `nuget push` [command](https://learn.microsoft.com/en-us/nuge
 To use this action in your GitHub repository, you can follow these steps:
 
 ```yaml
-uses: codebeltnet/nuget-push@v2
+uses: codebeltnet/nuget-push@v3
 ```
 
 ### Inputs
@@ -27,23 +27,73 @@ uses: codebeltnet/nuget-push@v2
 with:
   # The NuGet package source URL. Default is https://api.nuget.org/v3/index.json.
   source: 'https://api.nuget.org/v3/index.json'
-  # Sets the verbosity level of the command. 
-  # Allowed values are quiet, normal and detailed.
-  verbosity-level: 'quiet'
+  # Directory containing the .nupkg files to push; .snupkg files beside them are pushed with them.
+  # Default is the workspace.
+  package-directory: ''
+  # A static NuGet API key, passed from a secret.
+  # Provide either api-key or trusted-publishing-user.
+  api-key: ''
+  # The nuget.org profile name that owns the Trusted Publishing policy for the calling workflow.
+  # Requires the id-token write permission. Provide either api-key or trusted-publishing-user.
+  trusted-publishing-user: ''
+  # When true, validates the packages with nuget-release-validate before authenticating and pushing.
+  # Requires version and the nuget.org source. Default is false.
+  validate-release: 'false'
+  # The release version without the v prefix. Required when validate-release is true.
+  version: ''
+  # Optional full Git commit SHA every package must declare as its repository commit.
+  expected-commit-sha: ''
+  # Optional comma- or newline-separated NuGet package IDs the release must contain.
+  expected-package-ids: ''
 ```
 
 ### Outputs
 
 This action has no outputs.
 
+The composite action uses PowerShell 7 and the .NET SDK, both preinstalled on GitHub-hosted runners, so it runs on Linux, Windows, and macOS. Release validation requires the .NET 10 SDK or newer. Only `.nupkg` files directly inside `package-directory` are pushed, and the official NuGet tooling pushes each matching `.snupkg` with its package. The action fails when `dotnet nuget push` fails; it does not retry, poll, or confirm indexing.
+
+Exactly one authentication method is accepted. Trusted Publishing never falls back to an API key, and its short-lived key is only sent to nuget.org. Run it from the caller repository's own publication job, because the nuget.org policy binds the repository, workflow file, and environment of that job. When `validate-release` is true, packages are validated before any credential is requested, and validation and publication both target nuget.org.
+
+### Upgrading from v2
+
+v3 replaces the standalone NuGet CLI with `dotnet nuget push`, requires `api-key` or `trusted-publishing-user`, pushes from `package-directory` (the workspace by default), and removes `verbosity-level`.
+
 ## Examples
 
-### Deploy to nuget&#46;org
+### Deploy to nuget&#46;org with an API key
 
 ```yaml
 steps:
   - name: Push packages to NuGet
-    uses: codebeltnet/nuget-push@v2
+    uses: codebeltnet/nuget-push@v3
+    with:
+      api-key: ${{ secrets.NUGET_TOKEN }}
+```
+
+### Deploy a validated release with Trusted Publishing
+
+```yaml
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: nuget-org
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.validate.outputs.artifact }}
+          path: ${{ runner.temp }}/packages
+      - uses: codebeltnet/nuget-push@v3
+        with:
+          trusted-publishing-user: ${{ vars.NUGET_USER }}
+          package-directory: ${{ runner.temp }}/packages
+          validate-release: 'true'
+          version: ${{ needs.preflight.outputs.version }}
+          expected-commit-sha: ${{ needs.preflight.outputs.sha }}
+          expected-package-ids: ${{ needs.verification.outputs.package-ids }}
 ```
 
 > [!TIP]
