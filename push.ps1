@@ -21,7 +21,7 @@ $ErrorActionPreference = 'Stop'
 
 $level = @{ quiet = 0; minimal = 1; normal = 2; detailed = 3; diagnostic = 4 }[$Verbosity]
 $apiKey = $env:NUGET_PUSH_API_KEY
-$packages = @(Get-ChildItem -Path $PackageDirectory -Filter '*.nupkg' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+$packages = @(Get-ChildItem -LiteralPath $PackageDirectory -Filter '*.nupkg' -File -ErrorAction SilentlyContinue | Sort-Object Name)
 $symbols = @($packages | ForEach-Object { Get-Item -LiteralPath ([IO.Path]::ChangeExtension($_.FullName, '.snupkg')) -ErrorAction SilentlyContinue })
 
 $arguments = @('nuget', 'push', (Join-Path $PackageDirectory '*.nupkg'), '--source', $Source, '--skip-duplicate')
