@@ -1,0 +1,281 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    name: Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify action contracts
+        shell: pwsh
+        run: ./tests/Test-ActionContract.ps1
+
+  api-key:
+    name: API key publication (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install .NET
+        uses: codebeltnet/install-dotnet@v3
+      - name: Pack the fixture package and its symbol package
+        shell: pwsh
+        run: |
+          dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Start a local feed that accepts packages and symbol packages
+        shell: pwsh
+        run: |
+          Start-Process pwsh -ArgumentList '-NoProfile', '-File', 'tests/Start-PushFeed.ps1', '-Log', "$env:RUNNER_TEMP/feed.log"
+          '<configuration><packageSources><add key="fixture" value="http://localhost:5555/v3/index.json" allowInsecureConnections="true" /></packageSources></configuration>' |
+            Set-Content nuget.config
+          foreach ($attempt in 1..30) {
+            try { Invoke-RestMethod http://localhost:5555/v3/index.json | Out-Null; exit 0 } catch { Start-Sleep -Seconds 1 }
+          }
+          throw 'The local feed did not start.'
+      - name: Push from a package directory
+        uses: ./
+        with:
+          source: http://localhost:5555/v3/index.json
+          api-key: fixture-api-key
+          package-directory: ${{ runner.temp }}/packages
+      - name: Push from the default workspace directory
+        shell: pwsh
+        run: Copy-Item "$env:RUNNER_TEMP/packages/*" .
+      - uses: ./
+        with:
+          source: http://localhost:5555/v3/index.json
+          api-key: fixture-api-key
+      - name: Push without a credential input, with the API key inherited from the environment as in v2
+        uses: ./
+        env:
+          NUGET_API_KEY: inherited-api-key
+        with:
+          source: http://localhost:5555/v3/index.json
+          package-directory: ${{ runner.temp }}/packages
+      - name: Verify every push reached the feed with the API key it was given
+        shell: pwsh
+        run: |
+          $log = Get-Content "$env:RUNNER_TEMP/feed.log"
+          $log
+          foreach ($endpoint in '/api/v2/package/', '/api/v2/symbolpackage/') {
+            $pushes = @($log | Where-Object { $_ -like "PUT $endpoint key=fixture-api-key *" })
+            if ($pushes.Count -ne 2) { throw "Expected two pushes to $endpoint with the API key input, found $($pushes.Count)." }
+            $inherited = @($log | Where-Object { $_ -like "PUT $endpoint key=inherited-api-key *" })
+            if ($inherited.Count -ne 1) { throw "Expected one push to $endpoint with the inherited API key, found $($inherited.Count)." }
+          }
+
+  verbosity:
+    name: Verbosity levels and v2 calls (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install .NET
+        uses: codebeltnet/install-dotnet@v3
+      - name: Pack the fixture package and its symbol package
+        shell: pwsh
+        run: |
+          dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify input checks, rejection messages, logging and redaction at every level
+        shell: pwsh
+        run: ./tests/Test-PushBehavior.ps1 -PackageDirectory "$env:RUNNER_TEMP/packages"
+      - name: Create a separate local folder feed for every case
+        shell: pwsh
+        run: |
+          foreach ($case in 'quiet', 'minimal', 'normal', 'detailed', 'diagnostic', 'v2') {
+            New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/feed-$case" | Out-Null
+          }
+      - name: Quiet
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-quiet
+          api-key: fixture-api-key
+          verbosity-level: q
+          package-directory: ${{ runner.temp }}/packages
+      - name: Minimal
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-minimal
+          api-key: fixture-api-key
+          verbosity-level: minimal
+          package-directory: ${{ runner.temp }}/packages
+      - name: Normal
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-normal
+          api-key: fixture-api-key
+          verbosity-level: normal
+          package-directory: ${{ runner.temp }}/packages
+      - name: Detailed
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-detailed
+          api-key: fixture-api-key
+          verbosity-level: d
+          package-directory: ${{ runner.temp }}/packages
+      - name: Diagnostic
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-diagnostic
+          api-key: fixture-api-key
+          verbosity-level: diag
+          package-directory: ${{ runner.temp }}/packages
+      - name: v2 call without a credential input
+        shell: pwsh
+        run: Copy-Item "$env:RUNNER_TEMP/packages/*" .
+      - uses: ./
+        with:
+          source: ${{ runner.temp }}/feed-v2
+          verbosity-level: detailed
+      - name: Verify every case reached its feed
+        shell: pwsh
+        run: |
+          foreach ($case in 'quiet', 'minimal', 'normal', 'detailed', 'diagnostic', 'v2') {
+            if (-not (Get-ChildItem "$env:RUNNER_TEMP/feed-$case" -Recurse -Filter '*.nupkg' -File)) { throw "No package reached feed-$case." }
+          }
+
+  rejections:
+    name: Rejections and failure propagation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install .NET
+        uses: codebeltnet/install-dotnet@v3
+      - name: Pack the fixture package
+        shell: pwsh
+        run: |
+          dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # No nuget.config here: release validation restores its own dependencies from nuget.org in these cases.
+      - name: Create an empty folder feed that cases accepting another source must leave empty
+        shell: pwsh
+        run: New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/rejection-feed" | Out-Null
+      - name: Start a proxy that refuses and records connections to the nuget.org push host
+        shell: pwsh
+        run: |
+          # Cases that must target nuget.org run through this proxy: restores and validation downloads from
+          # api.nuget.org pass, while www.nuget.org, which receives uploads, is refused, so no fixture key leaves the runner.
+          Start-Process dotnet -ArgumentList 'run', '--file', 'tests/RecordingProxy.cs', '--', '5556', "$env:RUNNER_TEMP/proxy.log", 'www.nuget.org'
+          foreach ($attempt in 1..90) {
+            try { [Net.Sockets.TcpClient]::new('127.0.0.1', 5556).Dispose(); exit 0 } catch { Start-Sleep -Seconds 1 }
+          }
+          throw 'The recording proxy did not start.'
+      - id: unreachable
+        name: Unreachable source
+        continue-on-error: true
+        uses: ./
+        with:
+          source: https://localhost:1/v3/index.json
+          api-key: fixture-api-key
+          package-directory: ${{ runner.temp }}/packages
+      - id: ambiguous
+        name: Both authentication methods
+        continue-on-error: true
+        env:
+          HTTPS_PROXY: http://127.0.0.1:5556
+        uses: ./
+        with:
+          api-key: fixture-api-key
+          trusted-publishing-user: codebelt
+          package-directory: ${{ runner.temp }}/packages
+      - id: validated-unauthenticated
+        name: Release validation without a credential input
+        continue-on-error: true
+        env:
+          HTTPS_PROXY: http://127.0.0.1:5556
+        uses: ./
+        with:
+          validate-release: 'true'
+          version: 1.0.0
+          package-directory: ${{ runner.temp }}/packages
+      - id: unknown-verbosity
+        name: Unknown verbosity level
+        continue-on-error: true
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/rejection-feed
+          api-key: fixture-api-key
+          verbosity-level: loud
+          package-directory: ${{ runner.temp }}/packages
+      - id: trusted-elsewhere
+        name: Trusted Publishing to another source
+        continue-on-error: true
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/rejection-feed
+          trusted-publishing-user: codebelt
+          package-directory: ${{ runner.temp }}/packages
+      - id: validated-elsewhere
+        name: Release validation for another source
+        continue-on-error: true
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/rejection-feed
+          api-key: fixture-api-key
+          validate-release: 'true'
+          version: 1.0.0
+          package-directory: ${{ runner.temp }}/packages
+      - id: expectations-without-validation
+        name: Release expectations without validation
+        continue-on-error: true
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/rejection-feed
+          api-key: fixture-api-key
+          expected-commit-sha: ${{ github.sha }}
+          package-directory: ${{ runner.temp }}/packages
+      - id: invalid-release
+        name: Validation failure blocks publication
+        continue-on-error: true
+        env:
+          HTTPS_PROXY: http://127.0.0.1:5556
+        uses: ./
+        with:
+          api-key: fixture-api-key
+          validate-release: 'true'
+          version: 9.9.9
+          package-directory: ${{ runner.temp }}/packages
+      - id: trusted-without-policy
+        name: Trusted Publishing without a policy
+        continue-on-error: true
+        uses: ./
+        with:
+          trusted-publishing-user: codebelt-acceptance-without-policy
+          package-directory: ${{ runner.temp }}/packages
+      - name: Verify every case failed
+        shell: pwsh
+        env:
+          OUTCOMES: ${{ toJSON(steps) }}
+        run: |
+          $steps = $env:OUTCOMES | ConvertFrom-Json
+          $cases = 'unreachable', 'ambiguous', 'validated-unauthenticated', 'unknown-verbosity', 'trusted-elsewhere', 'validated-elsewhere', 'expectations-without-validation', 'invalid-release', 'trusted-without-policy'
+          $unexpected = $cases | Where-Object { $steps.$_.outcome -ne 'failure' }
+          if ($unexpected) { throw "Expected failure, but these cases did not fail: $($unexpected -join ', ')" }
+          $uploads = @(Get-ChildItem "$env:RUNNER_TEMP/rejection-feed" -Recurse -File)
+          if ($uploads) { throw "Rejected cases must never push, but the folder feed received: $($uploads.Name -join '; ')" }
+          $connections = @(Get-Content "$env:RUNNER_TEMP/proxy.log" -ErrorAction SilentlyContinue)
+          $connections
+          $pushes = @($connections | Where-Object { $_ -like 'CONNECT www.nuget.org:*' })
+          if ($pushes) { throw "Rejected nuget.org cases must never reach the push host, but the proxy saw: $($pushes -join '; ')" }
+          # Release validation restores and queries api.nuget.org, so an empty log means the proxy was bypassed.
+          if (-not ($connections | Where-Object { $_ -like '* tunneled' })) { throw 'The recording proxy saw no traffic, so it did not observe the nuget.org cases.' }
+          Write-Host "All $($cases.Count) cases failed as expected, and none reached a push endpoint."

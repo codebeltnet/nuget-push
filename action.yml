@@ -1,20 +1,137 @@
 name: NuGet Push from Codebelt
-description: An opinionated action that downloads existing NuGet packages and pushes them to a package source and publishes them.
+description: An opinionated action that pushes NuGet packages, and their symbol packages, to a package source with dotnet nuget push.
 inputs:
   source:
     description: The NuGet source to push the packages to. Default is https://api.nuget.org/v3/index.json.
     required: false
     default: 'https://api.nuget.org/v3/index.json'
+  package-directory:
+    description: Directory containing the .nupkg files to push; .snupkg files beside them are pushed with them. Default is the workspace.
+    required: false
+    default: ${{ github.workspace }}
+  api-key:
+    description: A static NuGet API key, passed from a secret. Provide at most one of api-key and trusted-publishing-user; without either, dotnet nuget push reads the API key from NUGET_API_KEY or NuGet configuration, as in v2. Release validation requires one of them.
+    required: false
+    default: ''
+  trusted-publishing-user:
+    description: The nuget.org profile name that owns the Trusted Publishing policy for the calling workflow. Requires the id-token write permission. Provide at most one of api-key and trusted-publishing-user.
+    required: false
+    default: ''
   verbosity-level:
-    description: Sets the verbosity level of the command. Allowed values are quiet, normal and detailed. The default is quiet.
-    required: true
+    description: Sets the verbosity level of the action's own logging, following the .NET CLI convention. Allowed values are q[uiet], m[inimal], n[ormal], d[etailed] and diag[nostic]. The default is quiet.
+    required: false
     default: 'quiet'
+  validate-release:
+    description: When true, validates the packages with codebeltnet/nuget-release-validate before authenticating and pushing. Requires version and the nuget.org source. Default is false.
+    required: false
+    default: 'false'
+  version:
+    description: The release version without the v prefix. Required when validate-release is true.
+    required: false
+    default: ''
+  expected-commit-sha:
+    description: Optional full Git commit SHA every package must declare as its repository commit. Applies when validate-release is true.
+    required: false
+    default: ''
+  expected-package-ids:
+    description: Optional comma- or newline-separated NuGet package IDs the release must contain, no more and no less. Applies when validate-release is true.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
-    - name: Push
-      run: nuget push '${{ github.workspace }}/*.nupkg' -Source ${{ inputs.source }} -SkipDuplicate -Verbosity ${{ inputs.verbosity-level }}
-      shell: bash
+    - id: inputs
+      name: Check inputs
+      shell: pwsh
+      env:
+        VERBOSITY: ${{ inputs.verbosity-level }}
+        PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
+        EXPECTED_COMMIT_SHA: ${{ inputs.expected-commit-sha }}
+        EXPECTED_PACKAGE_IDS: ${{ inputs.expected-package-ids }}
+        SOURCE: ${{ inputs.source }}
+        HAS_API_KEY: ${{ inputs.api-key != '' }}
+        TRUSTED_PUBLISHING_USER: ${{ inputs.trusted-publishing-user }}
+        VALIDATE_RELEASE: ${{ inputs.validate-release }}
+        RELEASE_VERSION: ${{ inputs.version }}
+        EXPECTED: ${{ inputs.expected-commit-sha }}${{ inputs.expected-package-ids }}
+      run: |
+        $verbosity = switch -Regex ("$env:VERBOSITY".Trim()) {
+          '^(|q|quiet)$' { 'quiet' }
+          '^(m|minimal)$' { 'minimal' }
+          '^(n|normal)$' { 'normal' }
+          '^(d|detailed)$' { 'detailed' }
+          '^(diag|diagnostic)$' { 'diagnostic' }
+          default { throw "verbosity-level must be q[uiet], m[inimal], n[ormal], d[etailed] or diag[nostic], not '$env:VERBOSITY'." }
+        }
+        $trusted = $env:TRUSTED_PUBLISHING_USER -ne ''
+        $authentication = if ($trusted) { 'trusted-publishing' } elseif ($env:HAS_API_KEY -eq 'true') { 'api-key' } else { 'nuget-configuration' }
+        "verbosity=$verbosity", "authentication=$authentication" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+        if ($verbosity -in 'detailed', 'diagnostic') {
+          Write-Host '::group::NuGet push inputs'
+          Write-Host "Source: $env:SOURCE"
+          Write-Host "Package directory: $env:PACKAGE_DIRECTORY"
+          Write-Host "Authentication: $authentication"
+          Write-Host "Verbosity: $verbosity"
+          Write-Host "Validate release: $env:VALIDATE_RELEASE; version: '$env:RELEASE_VERSION'; expected commit: '$env:EXPECTED_COMMIT_SHA'"
+          Write-Host "Expected package IDs: '$(($env:EXPECTED_PACKAGE_IDS -split '[,\r\n]+' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }) -join ', ')'"
+          Write-Host '::endgroup::'
+        }
+        if ($env:HAS_API_KEY -eq 'true' -and $trusted) {
+          throw 'Provide either api-key or trusted-publishing-user, not both.'
+        }
+        $nugetOrg = $env:SOURCE.TrimEnd('/') -eq 'https://api.nuget.org/v3/index.json'
+        if ($trusted -and -not $nugetOrg) {
+          throw "Trusted Publishing issues nuget.org API keys, so packages must be pushed to https://api.nuget.org/v3/index.json, not '$env:SOURCE'."
+        }
+        if ($env:VALIDATE_RELEASE -notin 'true', 'false') {
+          throw "validate-release must be 'true' or 'false', not '$env:VALIDATE_RELEASE'."
+        }
+        if ($env:VALIDATE_RELEASE -eq 'false') {
+          if ($env:EXPECTED -ne '') {
+            throw 'expected-commit-sha and expected-package-ids apply only when validate-release is true.'
+          }
+          exit 0
+        }
+        if ($env:RELEASE_VERSION -eq '') {
+          throw 'version is required when validate-release is true.'
+        }
+        if ($env:HAS_API_KEY -ne 'true' -and -not $trusted) {
+          throw 'validate-release requires api-key or trusted-publishing-user, so that an empty value, such as an unset repository variable, never publishes a validated release with an API key found elsewhere in the environment.'
+        }
+        if (-not $nugetOrg) {
+          throw "Release validation checks nuget.org, so packages must be pushed to https://api.nuget.org/v3/index.json, not '$env:SOURCE'."
+        }
+
+    - name: Validate release packages
+      if: ${{ inputs.validate-release == 'true' }}
+      uses: codebeltnet/nuget-release-validate@v1
+      with:
+        package-directory: ${{ inputs.package-directory }}
+        version: ${{ inputs.version }}
+        expected-commit-sha: ${{ inputs.expected-commit-sha }}
+        expected-package-ids: ${{ inputs.expected-package-ids }}
+
+    - id: trusted-publishing
+      name: Authenticate with NuGet Trusted Publishing
+      if: ${{ inputs.trusted-publishing-user != '' }}
+      uses: NuGet/login@v1
+      with:
+        user: ${{ inputs.trusted-publishing-user }}
+
+    - name: Push packages
+      shell: pwsh
+      env:
+        PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
+        SOURCE: ${{ inputs.source }}
+        NUGET_PUSH_API_KEY: ${{ inputs.trusted-publishing-user != '' && steps.trusted-publishing.outputs.NUGET_API_KEY || inputs.api-key }}
+        VERBOSITY: ${{ steps.inputs.outputs.verbosity }}
+        AUTHENTICATION: ${{ steps.inputs.outputs.authentication }}
+        TRUSTED_PUBLISHING_USER: ${{ inputs.trusted-publishing-user }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        # Without a credential input, dotnet nuget push reads the API key from NUGET_API_KEY or NuGet configuration, as v2 did.
+        & (Join-Path $env:ACTION_PATH 'push.ps1') -PackageDirectory $env:PACKAGE_DIRECTORY -Source $env:SOURCE -Verbosity $env:VERBOSITY -Authentication $env:AUTHENTICATION -TrustedPublishingUser $env:TRUSTED_PUBLISHING_USER
+        exit $LASTEXITCODE
 branding:
   icon: 'umbrella'
   color: 'blue'
