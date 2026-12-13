@@ -1,0 +1,158 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    name: Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Verify action contracts
+        shell: pwsh
+        run: ./tests/Test-ActionContract.ps1
+
+  api-key:
+    name: API key publication (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install .NET
+        uses: codebeltnet/install-dotnet@v3
+      - name: Pack the fixture package and its symbol package
+        shell: pwsh
+        run: |
+          dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Start a local feed that accepts packages and symbol packages
+        shell: pwsh
+        run: |
+          Start-Process pwsh -ArgumentList '-NoProfile', '-File', 'tests/Start-PushFeed.ps1', '-Log', "$env:RUNNER_TEMP/feed.log"
+          '<configuration><packageSources><add key="fixture" value="http://localhost:5555/v3/index.json" allowInsecureConnections="true" /></packageSources></configuration>' |
+            Set-Content nuget.config
+          foreach ($attempt in 1..30) {
+            try { Invoke-RestMethod http://localhost:5555/v3/index.json | Out-Null; exit 0 } catch { Start-Sleep -Seconds 1 }
+          }
+          throw 'The local feed did not start.'
+      - name: Push from a package directory
+        uses: ./
+        with:
+          source: http://localhost:5555/v3/index.json
+          api-key: fixture-api-key
+          package-directory: ${{ runner.temp }}/packages
+      - name: Push from the default workspace directory
+        shell: pwsh
+        run: Copy-Item "$env:RUNNER_TEMP/packages/*" .
+      - uses: ./
+        with:
+          source: http://localhost:5555/v3/index.json
+          api-key: fixture-api-key
+      - name: Verify both packages and symbol packages reached the feed with the API key
+        shell: pwsh
+        run: |
+          $log = Get-Content "$env:RUNNER_TEMP/feed.log"
+          $log
+          foreach ($endpoint in '/api/v2/package/', '/api/v2/symbolpackage/') {
+            $pushes = @($log | Where-Object { $_ -like "PUT $endpoint key=fixture-api-key *" })
+            if ($pushes.Count -ne 2) { throw "Expected two pushes to $endpoint, found $($pushes.Count)." }
+          }
+
+  rejections:
+    name: Rejections and failure propagation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install .NET
+        uses: codebeltnet/install-dotnet@v3
+      - name: Pack the fixture package
+        shell: pwsh
+        run: |
+          dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - id: unreachable
+        name: Unreachable source
+        continue-on-error: true
+        uses: ./
+        with:
+          source: https://localhost:1/v3/index.json
+          api-key: fixture-api-key
+          package-directory: ${{ runner.temp }}/packages
+      - id: ambiguous
+        name: Both authentication methods
+        continue-on-error: true
+        uses: ./
+        with:
+          api-key: fixture-api-key
+          trusted-publishing-user: codebelt
+          package-directory: ${{ runner.temp }}/packages
+      - id: unauthenticated
+        name: No authentication method
+        continue-on-error: true
+        uses: ./
+        with:
+          package-directory: ${{ runner.temp }}/packages
+      - id: trusted-elsewhere
+        name: Trusted Publishing to another source
+        continue-on-error: true
+        uses: ./
+        with:
+          source: https://localhost:1/v3/index.json
+          trusted-publishing-user: codebelt
+          package-directory: ${{ runner.temp }}/packages
+      - id: validated-elsewhere
+        name: Release validation for another source
+        continue-on-error: true
+        uses: ./
+        with:
+          source: https://localhost:1/v3/index.json
+          api-key: fixture-api-key
+          validate-release: 'true'
+          version: 1.0.0
+          package-directory: ${{ runner.temp }}/packages
+      - id: expectations-without-validation
+        name: Release expectations without validation
+        continue-on-error: true
+        uses: ./
+        with:
+          source: https://localhost:1/v3/index.json
+          api-key: fixture-api-key
+          expected-commit-sha: ${{ github.sha }}
+          package-directory: ${{ runner.temp }}/packages
+      - id: invalid-release
+        name: Validation failure blocks publication
+        continue-on-error: true
+        uses: ./
+        with:
+          api-key: fixture-api-key
+          validate-release: 'true'
+          version: 9.9.9
+          package-directory: ${{ runner.temp }}/packages
+      - id: trusted-without-policy
+        name: Trusted Publishing without a policy
+        continue-on-error: true
+        uses: ./
+        with:
+          trusted-publishing-user: codebelt-acceptance-without-policy
+          package-directory: ${{ runner.temp }}/packages
+      - name: Verify every case failed
+        shell: pwsh
+        env:
+          OUTCOMES: ${{ toJSON(steps) }}
+        run: |
+          $steps = $env:OUTCOMES | ConvertFrom-Json
+          $cases = 'unreachable', 'ambiguous', 'unauthenticated', 'trusted-elsewhere', 'validated-elsewhere', 'expectations-without-validation', 'invalid-release', 'trusted-without-policy'
+          $unexpected = $cases | Where-Object { $steps.$_.outcome -ne 'failure' }
+          if ($unexpected) { throw "Expected failure, but these cases did not fail: $($unexpected -join ', ')" }
+          Write-Host "All $($cases.Count) cases failed as expected."
