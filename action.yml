@@ -17,6 +17,10 @@ inputs:
     description: The nuget.org profile name that owns the Trusted Publishing policy for the calling workflow. Requires the id-token write permission. Provide at most one of api-key and trusted-publishing-user.
     required: false
     default: ''
+  verbosity-level:
+    description: Sets the verbosity level of the action's own logging, following the .NET CLI convention. Allowed values are q[uiet], m[inimal], n[ormal], d[etailed] and diag[nostic]. The default is quiet.
+    required: false
+    default: 'quiet'
   validate-release:
     description: When true, validates the packages with codebeltnet/nuget-release-validate before authenticating and pushing. Requires version and the nuget.org source. Default is false.
     required: false
@@ -36,9 +40,14 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Check inputs
+    - id: inputs
+      name: Check inputs
       shell: pwsh
       env:
+        VERBOSITY: ${{ inputs.verbosity-level }}
+        PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
+        EXPECTED_COMMIT_SHA: ${{ inputs.expected-commit-sha }}
+        EXPECTED_PACKAGE_IDS: ${{ inputs.expected-package-ids }}
         SOURCE: ${{ inputs.source }}
         HAS_API_KEY: ${{ inputs.api-key != '' }}
         TRUSTED_PUBLISHING_USER: ${{ inputs.trusted-publishing-user }}
@@ -46,7 +55,27 @@ runs:
         RELEASE_VERSION: ${{ inputs.version }}
         EXPECTED: ${{ inputs.expected-commit-sha }}${{ inputs.expected-package-ids }}
       run: |
+        $verbosity = switch -Regex ($env:VERBOSITY.Trim()) {
+          '^(|q|quiet)$' { 'quiet' }
+          '^(m|minimal)$' { 'minimal' }
+          '^(n|normal)$' { 'normal' }
+          '^(d|detailed)$' { 'detailed' }
+          '^(diag|diagnostic)$' { 'diagnostic' }
+          default { throw "verbosity-level must be q[uiet], m[inimal], n[ormal], d[etailed] or diag[nostic], not '$env:VERBOSITY'." }
+        }
         $trusted = $env:TRUSTED_PUBLISHING_USER -ne ''
+        $authentication = if ($trusted) { 'trusted-publishing' } elseif ($env:HAS_API_KEY -eq 'true') { 'api-key' } else { 'nuget-configuration' }
+        "verbosity=$verbosity", "authentication=$authentication" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+        if ($verbosity -in 'detailed', 'diagnostic') {
+          Write-Host '::group::NuGet push inputs'
+          Write-Host "Source: $env:SOURCE"
+          Write-Host "Package directory: $env:PACKAGE_DIRECTORY"
+          Write-Host "Authentication: $authentication"
+          Write-Host "Verbosity: $verbosity"
+          Write-Host "Validate release: $env:VALIDATE_RELEASE; version: '$env:RELEASE_VERSION'; expected commit: '$env:EXPECTED_COMMIT_SHA'"
+          Write-Host "Expected package IDs: '$(($env:EXPECTED_PACKAGE_IDS -split '[,\r\n]+' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }) -join ', ')'"
+          Write-Host '::endgroup::'
+        }
         if ($env:HAS_API_KEY -eq 'true' -and $trusted) {
           throw 'Provide either api-key or trusted-publishing-user, not both.'
         }
@@ -95,11 +124,13 @@ runs:
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
         SOURCE: ${{ inputs.source }}
         NUGET_PUSH_API_KEY: ${{ inputs.trusted-publishing-user != '' && steps.trusted-publishing.outputs.NUGET_API_KEY || inputs.api-key }}
+        VERBOSITY: ${{ steps.inputs.outputs.verbosity }}
+        AUTHENTICATION: ${{ steps.inputs.outputs.authentication }}
+        TRUSTED_PUBLISHING_USER: ${{ inputs.trusted-publishing-user }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
-        $arguments = @((Join-Path $env:PACKAGE_DIRECTORY '*.nupkg'), '--source', $env:SOURCE, '--skip-duplicate')
         # Without a credential input, dotnet nuget push reads the API key from NUGET_API_KEY or NuGet configuration, as v2 did.
-        if ($env:NUGET_PUSH_API_KEY) { $arguments += '--api-key', $env:NUGET_PUSH_API_KEY }
-        dotnet nuget push @arguments
+        & (Join-Path $env:ACTION_PATH 'push.ps1') -PackageDirectory $env:PACKAGE_DIRECTORY -Source $env:SOURCE -Verbosity $env:VERBOSITY -Authentication $env:AUTHENTICATION -TrustedPublishingUser $env:TRUSTED_PUBLISHING_USER
         exit $LASTEXITCODE
 branding:
   icon: 'umbrella'
