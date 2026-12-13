@@ -10,11 +10,11 @@ inputs:
     required: false
     default: ${{ github.workspace }}
   api-key:
-    description: A static NuGet API key, passed from a secret. Provide either api-key or trusted-publishing-user.
+    description: A static NuGet API key, passed from a secret. Provide at most one of api-key and trusted-publishing-user; without either, dotnet nuget push reads the API key from NUGET_API_KEY or NuGet configuration, as in v2. Release validation requires one of them.
     required: false
     default: ''
   trusted-publishing-user:
-    description: The nuget.org profile name that owns the Trusted Publishing policy for the calling workflow. Requires the id-token write permission. Provide either api-key or trusted-publishing-user.
+    description: The nuget.org profile name that owns the Trusted Publishing policy for the calling workflow. Requires the id-token write permission. Provide at most one of api-key and trusted-publishing-user.
     required: false
     default: ''
   validate-release:
@@ -50,9 +50,6 @@ runs:
         if ($env:HAS_API_KEY -eq 'true' -and $trusted) {
           throw 'Provide either api-key or trusted-publishing-user, not both.'
         }
-        if ($env:HAS_API_KEY -ne 'true' -and -not $trusted) {
-          throw 'Provide api-key or trusted-publishing-user to authenticate with the NuGet source.'
-        }
         $nugetOrg = $env:SOURCE.TrimEnd('/') -eq 'https://api.nuget.org/v3/index.json'
         if ($trusted -and -not $nugetOrg) {
           throw "Trusted Publishing issues nuget.org API keys, so packages must be pushed to https://api.nuget.org/v3/index.json, not '$env:SOURCE'."
@@ -68,6 +65,9 @@ runs:
         }
         if ($env:RELEASE_VERSION -eq '') {
           throw 'version is required when validate-release is true.'
+        }
+        if ($env:HAS_API_KEY -ne 'true' -and -not $trusted) {
+          throw 'validate-release requires api-key or trusted-publishing-user, so that an empty value, such as an unset repository variable, never publishes a validated release with an API key found elsewhere in the environment.'
         }
         if (-not $nugetOrg) {
           throw "Release validation checks nuget.org, so packages must be pushed to https://api.nuget.org/v3/index.json, not '$env:SOURCE'."
@@ -94,9 +94,12 @@ runs:
       env:
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
         SOURCE: ${{ inputs.source }}
-        NUGET_API_KEY: ${{ inputs.trusted-publishing-user != '' && steps.trusted-publishing.outputs.NUGET_API_KEY || inputs.api-key }}
+        NUGET_PUSH_API_KEY: ${{ inputs.trusted-publishing-user != '' && steps.trusted-publishing.outputs.NUGET_API_KEY || inputs.api-key }}
       run: |
-        dotnet nuget push (Join-Path $env:PACKAGE_DIRECTORY '*.nupkg') --source $env:SOURCE --api-key $env:NUGET_API_KEY --skip-duplicate
+        $arguments = @((Join-Path $env:PACKAGE_DIRECTORY '*.nupkg'), '--source', $env:SOURCE, '--skip-duplicate')
+        # Without a credential input, dotnet nuget push reads the API key from NUGET_API_KEY or NuGet configuration, as v2 did.
+        if ($env:NUGET_PUSH_API_KEY) { $arguments += '--api-key', $env:NUGET_PUSH_API_KEY }
+        dotnet nuget push @arguments
         exit $LASTEXITCODE
 branding:
   icon: 'umbrella'
