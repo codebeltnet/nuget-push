@@ -84,7 +84,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.validate.outputs.artifact }}
+          name: NuGet-Release
+          digest-mismatch: error
           path: ${{ runner.temp }}/packages
       - uses: codebeltnet/nuget-push@v3
         with:
