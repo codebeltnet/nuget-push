@@ -57,8 +57,9 @@ try {
         }
         try {
             $log = & pwsh -NoProfile -Command "& { `$ErrorActionPreference = 'Stop'; & '$checkScript' }" 2>&1 | ForEach-Object { "$_" }
-            # Error output wraps at the console width, with a '| ' gutter on continuation lines, so messages are matched on one line.
-            $flat = (($log -join ' ') -replace '\s+\|\s+', ' ') -replace '\s+', ' '
+            # Error output is colored and wraps at the console width, with a '| ' gutter on continuation lines,
+            # so messages are matched on one plain line.
+            $flat = ((($log -join ' ') -replace '\x1b\[[0-9;]*[A-Za-z]', '') -replace '\s+\|\s+', ' ') -replace '\s+', ' '
             [pscustomobject]@{ Exit = $LASTEXITCODE; Log = ($log -join "`n"); Flat = $flat; Output = (Get-Content -LiteralPath $output -Raw) }
         }
         finally {
