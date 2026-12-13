@@ -55,14 +55,23 @@ jobs:
         with:
           source: http://localhost:5555/v3/index.json
           api-key: fixture-api-key
-      - name: Verify both packages and symbol packages reached the feed with the API key
+      - name: Push without a credential input, with the API key inherited from the environment as in v2
+        uses: ./
+        env:
+          NUGET_API_KEY: inherited-api-key
+        with:
+          source: http://localhost:5555/v3/index.json
+          package-directory: ${{ runner.temp }}/packages
+      - name: Verify every push reached the feed with the API key it was given
         shell: pwsh
         run: |
           $log = Get-Content "$env:RUNNER_TEMP/feed.log"
           $log
           foreach ($endpoint in '/api/v2/package/', '/api/v2/symbolpackage/') {
             $pushes = @($log | Where-Object { $_ -like "PUT $endpoint key=fixture-api-key *" })
-            if ($pushes.Count -ne 2) { throw "Expected two pushes to $endpoint, found $($pushes.Count)." }
+            if ($pushes.Count -ne 2) { throw "Expected two pushes to $endpoint with the API key input, found $($pushes.Count)." }
+            $inherited = @($log | Where-Object { $_ -like "PUT $endpoint key=inherited-api-key *" })
+            if ($inherited.Count -ne 1) { throw "Expected one push to $endpoint with the inherited API key, found $($inherited.Count)." }
           }
 
   verbosity:
@@ -82,6 +91,9 @@ jobs:
         run: |
           dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify input checks, rejection messages, logging and redaction at every level
+        shell: pwsh
+        run: ./tests/Test-PushBehavior.ps1 -PackageDirectory "$env:RUNNER_TEMP/packages"
       - name: Create a separate local folder feed for every case
         shell: pwsh
         run: |
@@ -153,6 +165,16 @@ jobs:
         run: |
           dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Start a local feed that records any upload a rejected case attempts
+        shell: pwsh
+        run: |
+          Start-Process pwsh -ArgumentList '-NoProfile', '-File', 'tests/Start-PushFeed.ps1', '-Log', "$env:RUNNER_TEMP/feed.log"
+          '<configuration><packageSources><add key="fixture" value="http://localhost:5555/v3/index.json" allowInsecureConnections="true" /></packageSources></configuration>' |
+            Set-Content nuget.config
+          foreach ($attempt in 1..30) {
+            try { Invoke-RestMethod http://localhost:5555/v3/index.json | Out-Null; exit 0 } catch { Start-Sleep -Seconds 1 }
+          }
+          throw 'The local feed did not start.'
       - id: unreachable
         name: Unreachable source
         continue-on-error: true
@@ -182,7 +204,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          source: https://localhost:1/v3/index.json
+          source: http://localhost:5555/v3/index.json
           api-key: fixture-api-key
           verbosity-level: loud
           package-directory: ${{ runner.temp }}/packages
@@ -191,7 +213,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          source: https://localhost:1/v3/index.json
+          source: http://localhost:5555/v3/index.json
           trusted-publishing-user: codebelt
           package-directory: ${{ runner.temp }}/packages
       - id: validated-elsewhere
@@ -199,7 +221,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          source: https://localhost:1/v3/index.json
+          source: http://localhost:5555/v3/index.json
           api-key: fixture-api-key
           validate-release: 'true'
           version: 1.0.0
@@ -209,7 +231,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          source: https://localhost:1/v3/index.json
+          source: http://localhost:5555/v3/index.json
           api-key: fixture-api-key
           expected-commit-sha: ${{ github.sha }}
           package-directory: ${{ runner.temp }}/packages
@@ -238,4 +260,6 @@ jobs:
           $cases = 'unreachable', 'ambiguous', 'validated-unauthenticated', 'unknown-verbosity', 'trusted-elsewhere', 'validated-elsewhere', 'expectations-without-validation', 'invalid-release', 'trusted-without-policy'
           $unexpected = $cases | Where-Object { $steps.$_.outcome -ne 'failure' }
           if ($unexpected) { throw "Expected failure, but these cases did not fail: $($unexpected -join ', ')" }
-          Write-Host "All $($cases.Count) cases failed as expected."
+          $uploads = @(Get-Content "$env:RUNNER_TEMP/feed.log" | Where-Object { $_ -like 'PUT *' })
+          if ($uploads) { throw "Rejected cases must never upload, but the feed received: $($uploads -join '; ')" }
+          Write-Host "All $($cases.Count) cases failed as expected, and none reached the push endpoint."
