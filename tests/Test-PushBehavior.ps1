@@ -154,3 +154,5 @@ finally {
 
 if ($failures.Count) { throw "$($failures.Count) nuget-push behavior check(s) failed: $($failures -join '; ')" }
 Write-Host 'All nuget-push behavior checks passed.'
+# Failures throw above; the last expected native failure must not become this script's exit code.
+exit 0
