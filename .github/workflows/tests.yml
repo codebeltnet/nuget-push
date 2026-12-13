@@ -165,16 +165,10 @@ jobs:
         run: |
           dotnet pack tests/Fixture --configuration Release --output "$env:RUNNER_TEMP/packages"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Start a local feed that records any upload a rejected case attempts
+      # No nuget.config here: release validation restores its own dependencies from nuget.org in these cases.
+      - name: Create an empty folder feed that cases accepting another source must leave empty
         shell: pwsh
-        run: |
-          Start-Process pwsh -ArgumentList '-NoProfile', '-File', 'tests/Start-PushFeed.ps1', '-Log', "$env:RUNNER_TEMP/feed.log"
-          '<configuration><packageSources><add key="fixture" value="http://localhost:5555/v3/index.json" allowInsecureConnections="true" /></packageSources></configuration>' |
-            Set-Content nuget.config
-          foreach ($attempt in 1..30) {
-            try { Invoke-RestMethod http://localhost:5555/v3/index.json | Out-Null; exit 0 } catch { Start-Sleep -Seconds 1 }
-          }
-          throw 'The local feed did not start.'
+        run: New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/rejection-feed" | Out-Null
       - name: Start a proxy that refuses and records connections to the nuget.org push host
         shell: pwsh
         run: |
@@ -218,7 +212,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          source: http://localhost:5555/v3/index.json
+          source: ${{ runner.temp }}/rejection-feed
           api-key: fixture-api-key
           verbosity-level: loud
           package-directory: ${{ runner.temp }}/packages
@@ -227,7 +221,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          source: http://localhost:5555/v3/index.json
+          source: ${{ runner.temp }}/rejection-feed
           trusted-publishing-user: codebelt
           package-directory: ${{ runner.temp }}/packages
       - id: validated-elsewhere
@@ -235,7 +229,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          source: http://localhost:5555/v3/index.json
+          source: ${{ runner.temp }}/rejection-feed
           api-key: fixture-api-key
           validate-release: 'true'
           version: 1.0.0
@@ -245,7 +239,7 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          source: http://localhost:5555/v3/index.json
+          source: ${{ runner.temp }}/rejection-feed
           api-key: fixture-api-key
           expected-commit-sha: ${{ github.sha }}
           package-directory: ${{ runner.temp }}/packages
@@ -276,8 +270,8 @@ jobs:
           $cases = 'unreachable', 'ambiguous', 'validated-unauthenticated', 'unknown-verbosity', 'trusted-elsewhere', 'validated-elsewhere', 'expectations-without-validation', 'invalid-release', 'trusted-without-policy'
           $unexpected = $cases | Where-Object { $steps.$_.outcome -ne 'failure' }
           if ($unexpected) { throw "Expected failure, but these cases did not fail: $($unexpected -join ', ')" }
-          $uploads = @(Get-Content "$env:RUNNER_TEMP/feed.log" | Where-Object { $_ -like 'PUT *' })
-          if ($uploads) { throw "Rejected cases must never upload, but the feed received: $($uploads -join '; ')" }
+          $uploads = @(Get-ChildItem "$env:RUNNER_TEMP/rejection-feed" -Recurse -File)
+          if ($uploads) { throw "Rejected cases must never push, but the folder feed received: $($uploads.Name -join '; ')" }
           $connections = @(Get-Content "$env:RUNNER_TEMP/proxy.log" -ErrorAction SilentlyContinue)
           $connections
           $pushes = @($connections | Where-Object { $_ -like 'CONNECT www.nuget.org:*' })
