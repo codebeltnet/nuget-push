@@ -104,7 +104,7 @@ runs:
 
     - name: Validate release packages
       if: ${{ inputs.validate-release == 'true' }}
-      uses: codebeltnet/nuget-release-validate@c2d043cf330746e5ead64a37aebd523474c148e1 # v1.1.0 candidate
+      uses: codebeltnet/nuget-release-validate@v1
       with:
         package-directory: ${{ inputs.package-directory }}
         version: ${{ inputs.version }}
