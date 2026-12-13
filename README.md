@@ -94,6 +94,7 @@ steps:
 ```yaml
 jobs:
   publish:
+    needs: [preflight, verification]
     runs-on: ubuntu-latest
     environment: nuget-org
     permissions:
