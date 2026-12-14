@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Verify action contracts
         shell: pwsh
         run: ./tests/Test-ActionContract.ps1
@@ -24,7 +24,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install .NET
         uses: codebeltnet/install-dotnet@v3
       - name: Pack the fixture package and its symbol package
@@ -83,7 +83,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install .NET
         uses: codebeltnet/install-dotnet@v3
       - name: Pack the fixture package and its symbol package
@@ -157,7 +157,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install .NET
         uses: codebeltnet/install-dotnet@v3
       - name: Pack the fixture package
